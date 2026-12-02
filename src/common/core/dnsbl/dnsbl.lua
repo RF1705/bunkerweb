@@ -15,6 +15,7 @@ local spawn = ngx.thread.spawn
 local wait = ngx.thread.wait
 local arpa_str = resolver.arpa_str
 local get_ips = utils.get_ips
+local get_country = utils.get_country
 local has_variable = utils.has_variable
 local get_deny_status = utils.get_deny_status
 local kill_all_threads = utils.kill_all_threads
@@ -186,6 +187,43 @@ function dnsbl:init_worker()
 	return self:ret(true, "success")
 end
 
+-- Rules use COUNTRY:provider or COUNTRY:*.domain tokens.
+function dnsbl:active_servers()
+	local rules = self.variables["DNSBL_IGNORE_COUNTRY_SERVERS"] or ""
+	local servers = self.variables["DNSBL_LIST"]
+	if rules == "" then
+		return servers
+	end
+
+	local country = get_country(self.ctx.bw.remote_addr)
+	if not country then
+		return servers
+	end
+
+	local active = {}
+	for server in servers:gmatch("%S+") do
+		local ignored = false
+		local hostname = server:lower():gsub("%.$", "")
+		for rule in rules:gmatch("%S+") do
+			local code, provider = rule:match("^(%a%a):(.+)$")
+			if code and code:upper() == country then
+				provider = provider:lower():gsub("%.$", "")
+				if
+					hostname == provider
+					or (provider:sub(1, 2) == "*." and hostname:sub(-(#provider - 1)) == provider:sub(2))
+				then
+					ignored = true
+					break
+				end
+			end
+		end
+		if not ignored then
+			table.insert(active, server)
+		end
+	end
+	return table.concat(active, " ")
+end
+
 function dnsbl:access()
 	-- Check if access is needed
 	if self.variables["USE_DNSBL"] ~= "yes" then
@@ -216,18 +254,18 @@ function dnsbl:access()
 			if merr then
 				self.logger:log(ERR, "error while matching DNSBL ignore list: " .. merr)
 			elseif match then
-				-- Cache as OK to avoid repeated checks
-				local ok_cache, err_cache = self:add_to_cache(self.ctx.bw.remote_addr, "ok")
-				if not ok_cache then
-					self.logger:log(ERR, "error while adding element to cache : " .. err_cache)
-				end
 				return self:ret(true, "client IP " .. self.ctx.bw.remote_addr .. " is ignored for DNSBL checks")
 			end
 		end
 	end
 
+	local servers = self:active_servers()
+	if servers == "" then
+		return self:ret(true, "no DNSBL servers applicable to client country")
+	end
+
 	-- Check if IP is in cache
-	local ok, cached = self:is_in_cache(self.ctx.bw.remote_addr)
+	local ok, cached = self:is_in_cache(self.ctx.bw.remote_addr, servers)
 	if not ok then
 		return self:ret(false, "error while checking cache : " .. cached)
 	elseif cached then
@@ -246,9 +284,9 @@ function dnsbl:access()
 			}
 		)
 	end
-	-- Loop on DNSBL list
+	-- Loop on applicable DNSBL list
 	local threads = {}
-	for server in self.variables["DNSBL_LIST"]:gmatch("%S+") do
+	for server in servers:gmatch("%S+") do
 		-- Create thread
 		local thread = spawn(is_in_dnsbl, self.ctx.bw.remote_addr, server)
 		threads[server] = thread
@@ -307,7 +345,7 @@ function dnsbl:access()
 		-- Blacklisted by a server : add to cache and deny access
 		if ret_threads then
 			-- A cache failure must not lift the denial
-			local ok, err = self:add_to_cache(self.ctx.bw.remote_addr, ret_server)
+			local ok, err = self:add_to_cache(self.ctx.bw.remote_addr, ret_server, nil, servers)
 			if not ok then
 				self.logger:log(ERR, "error while adding element to cache : " .. err)
 			end
@@ -326,7 +364,7 @@ function dnsbl:access()
 	-- IP is not in DNSBL
 	if has_answer then
 		-- A provider that failed proves nothing, so the clean verdict only lives a minute then
-		local ok, err = self:add_to_cache(self.ctx.bw.remote_addr, "ok", has_error and 60 or nil)
+		local ok, err = self:add_to_cache(self.ctx.bw.remote_addr, "ok", has_error and 60 or nil, servers)
 		if not ok then
 			return self:ret(false, "IP is not in DNSBL (error = " .. err .. ")")
 		end
@@ -338,16 +376,20 @@ function dnsbl:preread()
 	return self:access()
 end
 
-function dnsbl:is_in_cache(ip)
-	local ok, data = self.cachestore_local:get("plugin_dnsbl_" .. self.ctx.bw.server_name .. ip)
+function dnsbl:cache_key(ip, servers)
+	return "plugin_dnsbl_v2_" .. self.ctx.bw.server_name .. ":" .. ip .. ":" .. (servers or self.variables["DNSBL_LIST"])
+end
+
+function dnsbl:is_in_cache(ip, servers)
+	local ok, data = self.cachestore_local:get(self:cache_key(ip, servers))
 	if not ok then
 		return false, data
 	end
 	return true, data
 end
 
-function dnsbl:add_to_cache(ip, value, ttl)
-	local ok, err = self.cachestore_local:set("plugin_dnsbl_" .. self.ctx.bw.server_name .. ip, value, ttl or 86400)
+function dnsbl:add_to_cache(ip, value, ttl, servers)
+	local ok, err = self.cachestore_local:set(self:cache_key(ip, servers), value, ttl or 86400)
 	if not ok then
 		return false, err
 	end
