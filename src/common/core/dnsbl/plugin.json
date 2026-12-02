@@ -23,6 +23,15 @@
       "regex": "^.*$",
       "type": "multivalue"
     },
+    "DNSBL_IGNORE_COUNTRY_SERVERS": {
+      "context": "multisite",
+      "default": "",
+      "help": "Space-separated country/provider exclusions (ISO alpha-2 code followed by a colon and an exact DNSBL hostname or *.domain suffix). Example: DE:*.spamhaus.org. Unknown client countries are checked normally.",
+      "id": "dnsbl-ignore-country-servers",
+      "label": "DNSBL country/provider exclusions",
+      "regex": "^(?:[A-Za-z]{2}:(?:\\*\\.)?[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+\\.?\\s*)*$",
+      "type": "multivalue"
+    },
     "DNSBL_IGNORE_IP": {
       "context": "multisite",
       "default": "",
